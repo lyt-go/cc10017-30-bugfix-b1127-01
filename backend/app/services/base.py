@@ -11,6 +11,8 @@ class BaseModuleService:
     ENTITY = ""
     LIST_FIELDS: list[str] = []
     REQUIRED_FIELDS: list[str] = []
+    # CSV 导出时按原值写出的数值字段；其余字段保持原有的文字转义。
+    NUMERIC_FIELDS: list[str] = []
     STATUS_ORDER: list[str] = []
     ACTION_RULES: dict[str, str] = {}
     NEGATIVE_ACTIONS: list[str] = []
@@ -57,7 +59,11 @@ class BaseModuleService:
         entry["pending"] = True
         entry["abnormal"] = False
         rows.append(entry)
+        self.after_create(entry)
         return entry, []
+
+    def after_create(self, entry: dict[str, Any]) -> None:
+        """登记后的领域联动；默认无动作，由需要的模块覆写。"""
 
     def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
         entry = store.find(self.MODULE, entry_id)

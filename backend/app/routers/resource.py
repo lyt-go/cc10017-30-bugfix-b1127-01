@@ -10,6 +10,8 @@ from fastapi.responses import StreamingResponse
 
 from app.schemas import ActionPayload, ActionResult, EntryPayload, PageResult
 from app.services import service_for
+from app.services.coordinates import csv_safe_value
+from app.services.endpoint_delivery import delivery_ledger
 
 router = APIRouter(prefix="/api", tags=["业务资源"])
 
@@ -60,17 +62,67 @@ def export_entries(
     output.write("\ufeff")
     writer = csv.writer(output, lineterminator="\n")
     writer.writerow(["id", *service.LIST_FIELDS, "status"])
+    columns = ["id", *service.LIST_FIELDS, "status"]
+    numeric_fields = set(service.NUMERIC_FIELDS)
     for item in items:
         values = [item.get("id"), *(item.get(field, "") for field in service.LIST_FIELDS),
                   item.get("status", "")]
         writer.writerow([
-            "'" + str(value) if str(value or "").startswith(("=", "+", "-", "@")) else value
-            for value in values
+            csv_safe_value(value, numeric=column in numeric_fields)
+            for column, value in zip(columns, values)
         ])
     return StreamingResponse(
         iter([output.getvalue()]), media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f'attachment; filename="{module}.csv"'},
     )
+
+
+@router.get("/{module}/{entry_id}/delivery", response_model=dict)
+def get_delivery(module: str, entry_id: int) -> dict[str, Any]:
+    """端点坐标交付表及其回执；生成中断后仍可查到上一笔实际交付的坐标。"""
+    service = require_service(module)
+    reader = getattr(service, "delivery_receipts", None)
+    if reader is None:
+        raise HTTPException(status_code=404, detail=f"{service.ENTITY}没有端点坐标交付表")
+    payload = reader(entry_id)
+    if payload is None:
+        raise HTTPException(status_code=404, detail=f"{service.ENTITY} {entry_id} 不存在或已归档")
+    return payload
+
+
+@router.get("/{module}/{entry_id}/delivery/export")
+def export_delivery(module: str, entry_id: int) -> StreamingResponse:
+    """导出端点坐标交付表 CSV；列名与顺序固定。"""
+    service = require_service(module)
+    reader = getattr(service, "delivery_receipts", None)
+    if reader is None:
+        raise HTTPException(status_code=404, detail=f"{service.ENTITY}没有端点坐标交付表")
+    payload = reader(entry_id)
+    if payload is None:
+        raise HTTPException(status_code=404, detail=f"{service.ENTITY} {entry_id} 不存在或已归档")
+
+    output = io.StringIO()
+    output.write("\ufeff")
+    writer = csv.writer(output, lineterminator="\n")
+    writer.writerow(delivery_ledger.RECEIPT_CSV_COLUMNS)
+    for receipt in payload.get("回执", []):
+        for row in delivery_ledger.receipt_rows_for_csv(receipt):
+            writer.writerow(row)
+    return StreamingResponse(
+        iter([output.getvalue()]), media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{module}-{entry_id}-delivery.csv"'},
+    )
+
+
+@router.post("/{module}/{entry_id}/delivery", response_model=ActionResult)
+def regenerate_delivery(module: str, entry_id: int) -> ActionResult:
+    """重试生成端点坐标交付表；已实际交付成功的端点坐标沿用。"""
+    service = require_service(module)
+    redeliver = getattr(service, "redeliver", None)
+    if redeliver is None:
+        raise HTTPException(status_code=404, detail=f"{service.ENTITY}没有端点坐标交付表")
+    payload, message = redeliver(entry_id)
+    return ActionResult(ok=payload is not None, message=message, entry=payload)
 
 
 @router.get("/{module}/{entry_id}", response_model=dict)
